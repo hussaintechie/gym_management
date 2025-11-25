@@ -1,177 +1,200 @@
 import { LoginModel } from "../models/LoginModel.js";
-import { getTenantDB } from "../config/tenantDB.js";
+import { ConfigModel } from "../models/ConfigModel.js";
 import { masterDB } from "../config/masterDB.js";
+import { getTenantDB } from "../config/tenantDB.js";
+import { sendmail } from "../utils/mailer.js";
+
+// ======================================================================
+// LOGIN
+// ======================================================================
 
 export const login = async (req, res) => {
-    const { email, password } = req.body;
+  const { email, password } = req.body;
 
-    try {
-        // 1. Check email in master DB
-        const user = await LoginModel.findByEmail(email);
-        if (!user) {
-            return res.status(400).json({ message: "Email not found" });
-        }
+  try {
+    const user = await LoginModel.findByEmail(email);
+    if (!user) return res.status(400).json({ message: "Email not found" });
 
-        // 2. Compare password (no hash now)
-        if (password !== user.login_password) {
-            return res.status(400).json({ message: "Incorrect password" });
-        }
-
-        // 3. Get tenant DB config for this gym
-        const conf = await LoginModel.getConfig(user.gym_id);
-        if (!conf) {
-            return res.status(500).json({ message: "Database config missing" });
-        }
-
-        // 4. Connect to tenant DB
-        let gymDB;
-        try {
-            gymDB = getTenantDB(conf);
-            await gymDB.query("SELECT 1");   // Test connection
-        } catch (err) {
-            console.log("Tenant DB Connect Error:", err);
-            return res.status(500).json({ message: "Tenant DB connection failed" });
-        }
-
-        // 5. Validate required tables exist
-        const checkTable = await gymDB.query(`
-            SELECT to_regclass('public.tbl_member') AS exists;
-        `);
-
-        if (!checkTable.rows[0].exists) {
-            return res.status(500).json({
-                message: "Client database tables missing"
-            });
-        }
-
-        // 6. Query example: total members
-        const members = await gymDB.query("SELECT COUNT(*) AS total FROM tbl_member");
-
-        return res.json({
-            message: "Login Successful",
-            gym_id: user.gym_id,
-            email: user.login_email,
-            total_members: members.rows[0].total
-        });
-
-    } catch (err) {
-        console.log("Login Error:", err);
-        res.status(500).json({ message: "Server Error", error: err.message });
+    if (password !== user.login_password) {
+      return res.status(400).json({ message: "Incorrect password" });
     }
+
+    const conf = await ConfigModel.getConfig(user.gym_id);
+    if (!conf) return res.status(500).json({ message: "Config missing" });
+
+    const tenantDB = getTenantDB(conf);
+    await tenantDB.query("SELECT 1");
+
+    const result = await tenantDB.query("SELECT COUNT(*) AS total FROM tbl_member");
+
+    res.json({
+      message: "Login successful",
+      total_members: result.rows[0].total,
+    });
+
+  } catch (err) {
+    console.log(err);
+    res.status(500).json({ message: "Server error" });
+  }
 };
 
+// ======================================================================
+// SIGNUP
+// ======================================================================
+
 export const signup = async (req, res) => {
-    const { gym_name, owner_name, email, phone, address, district, password } = req.body;
+  const { gym_name, owner_name, email, phone, address, district, password } = req.body;
 
-    try {
-        // Step 1: Check if email already exists
-        const exists = await masterDB.query(
-            "SELECT * FROM tbl_login WHERE login_email = $1",
-            [email]
-        );
-        if (exists.rows.length > 0) {
-            return res.status(400).json({ message: "Email already registered" });
-        }
+  try {
+    // Already exists?
+    const exists = await LoginModel.findByEmail(email);
+    if (exists) return res.status(400).json({ message: "Email already exists" });
 
-        // Step 2: Insert gym into master DB
-        const gymRes = await masterDB.query(
-            `INSERT INTO tbl_gym_master 
-            (gym_name, gym_owner_name, gym_email, gym_phone, gym_address, gym_district) 
-            VALUES ($1, $2, $3, $4, $5, $6) RETURNING gym_id`,
-            [gym_name, owner_name, email, phone, address, district]
-        );
+    // Create gym in master
+    const gymRes = await masterDB.query(
+      `INSERT INTO tbl_gym_master 
+        (gym_name, gym_owner_name, gym_email, gym_phone, gym_address, gym_district) 
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING gym_id`,
+      [gym_name, owner_name, email, phone, address, district]
+    );
 
-        const gym_id = gymRes.rows[0].gym_id;
+    const gym_id = gymRes.rows[0].gym_id;
 
-        // Step 3: Store login (NO hashing for now)
-        await masterDB.query(
-            `INSERT INTO tbl_login (gym_id, login_email, login_password, login_role)
-             VALUES ($1, $2, $3, 'owner')`,
-            [gym_id, email, password]
-        );
+    // Create login
+    await LoginModel.createLogin(gym_id, email, password);
 
-        // Step 4: Create database name
-        let cleanName = gym_name.toLowerCase().replace(/[^a-z0-9]/g, "_");
-        const clientDBName = `${cleanName}db`;
+    // Create DB name
+    const dbName = gym_name.toLowerCase().replace(/[^a-z0-9]/g, "_") + "db";
 
-        // Step 5: Create the new database
-        await masterDB.query(`CREATE DATABASE ${clientDBName}`);
+    await masterDB.query(`CREATE DATABASE ${dbName}`);
 
-        // Step 6: Insert config BEFORE connecting
-        await masterDB.query(
-            `INSERT INTO tbl_config
-             (gym_id, host, port, user_name, user_password, gym_database_name)
-             VALUES ($1, 'localhost', 5432, 'postgres', 'root', $2)`,
-            [gym_id, clientDBName]
-        );
+    await ConfigModel.insertConfig({ gym_id, dbName });
 
-        // Step 7: Fetch config and connect via tenantDB.js
-        const conf = {
-            host: "localhost",
-            port: 5432,
-            user_name: "postgres",
-            user_password: "root",
-            gym_database_name: clientDBName
-        };
+    // Connect & create tables
+    const conf = await ConfigModel.getConfig(gym_id);
+    const tenantDB = getTenantDB(conf);
 
-        const clientDB = getTenantDB(conf);
+    await tenantDB.query(`
+        CREATE TABLE tbl_member (
+            member_id SERIAL PRIMARY KEY,
+            member_name VARCHAR(150),
+            member_email VARCHAR(150),
+            member_phone VARCHAR(20),
+            member_area VARCHAR(80),
+            member_active BOOLEAN DEFAULT TRUE,
+            member_created TIMESTAMP DEFAULT NOW()
+        )`
+    );
+    await tenantDB.query(
+       `CREATE TABLE tbl_package (
+        package_id SERIAL PRIMARY KEY, 
+        package_name VARCHAR(150),
+        package_duration_days INT, 
+        package_price NUMERIC(10,2), 
+        package_created TIMESTAMP DEFAULT NOW() )` );
+    await tenantDB.query( `
+      CREATE TABLE tbl_member_membership (
+       membership_id SERIAL PRIMARY KEY, 
+       member_id INT, 
+       package_id INT, 
+       membership_joining_date DATE, 
+       membership_expiry_date DATE, 
+       membership_status BOOLEAN DEFAULT TRUE, 
+       membership_created TIMESTAMP DEFAULT NOW() )` );
+    await tenantDB.query( `
+      CREATE TABLE tbl_payment ( 
+      payment_id SERIAL PRIMARY KEY, 
+      member_id INT, package_id INT, 
+      membership_id INT, 
+      payment_mode VARCHAR(50), 
+      payment_status VARCHAR(50), 
+      payment_amount  NUMERIC(10,2),
+      payment_balance numeric(10,2),
+      payment_paid    numeric(10,2),
+      
+      payment_received TIMESTAMP DEFAULT NOW() )` );
 
-        // Step 8: Create tables in tenant DB
-        await clientDB.query(`
-            CREATE TABLE tbl_member (
-                member_id SERIAL PRIMARY KEY,
-                member_name VARCHAR(150),
-                member_email VARCHAR(150),
-                member_phone VARCHAR(20),
-                member_area VARCHAR(80),
-                member_active BOOLEAN DEFAULT TRUE,
-                member_created TIMESTAMP DEFAULT NOW()
-            );
-        `);
+    res.json({ message: "Signup successful", gym_id, dbName });
 
-        await clientDB.query(`
-            CREATE TABLE tbl_package (
-                package_id SERIAL PRIMARY KEY,
-                package_name VARCHAR(150),
-                package_duration_days INT,
-                package_price NUMERIC(10,2),
-                package_created TIMESTAMP DEFAULT NOW()
-            );
-        `);
+  } catch (err) {
+    console.log(err);
+    res.status(500).json({ message: "Signup error" });
+  }
+};
 
-        await clientDB.query(`
-            CREATE TABLE tbl_member_membership (
-                membership_id SERIAL PRIMARY KEY,
-                member_id INT,
-                package_id INT,
-                membership_joining_date DATE,
-                membership_expiry_date DATE,
-                membership_status BOOLEAN DEFAULT TRUE,
-                membership_created TIMESTAMP DEFAULT NOW()
-            );
-        `);
+// ======================================================================
+// FORGOT PASSWORD
+// ======================================================================
 
-        await clientDB.query(`
-            CREATE TABLE tbl_payment (
-                payment_id SERIAL PRIMARY KEY,
-                member_id INT,
-                package_id INT,
-                membership_id INT,
-                payment_mode VARCHAR(50),
-                payment_status VARCHAR(50),
-                payment_amount NUMERIC(10,2),
-                payment_received TIMESTAMP DEFAULT NOW()
-            );
-        `);
+const generateOtp = () =>
+  Math.floor(100000 + Math.random() * 900000).toString();
 
-        res.json({
-            message: "Signup successful",
-            gym_id,
-            client_database: clientDBName
-        });
+export const forgetPassword = async (req, res) => {
+  const { email } = req.body;
 
-    } catch (err) {
-        console.log(err);
-        res.status(500).json({ message: "Signup Error", error: err.message });
+  try {
+    const user = await LoginModel.findByEmail(email);
+    if (!user) return res.status(400).json({ message: "Email not found" });
+
+    const otp = generateOtp();
+
+    const existing = await masterDB.query(
+      "SELECT * FROM tbl_reset_token WHERE email=$1",
+      [email]
+    );
+
+    if (existing.rows.length > 0) {
+      await masterDB.query(
+        `UPDATE tbl_reset_token 
+         SET otp=$1, expires_at = NOW() + INTERVAL '5 minutes'
+         WHERE email=$2`,
+        [otp, email]
+      );
+    } else {
+      await masterDB.query(
+        `INSERT INTO tbl_reset_token (email, otp, expires_at)
+         VALUES ($1,$2,NOW() + INTERVAL '5 minutes')`,
+        [email, otp]
+      );
     }
+
+    await sendmail(email, "Reset OTP", `<b>Your OTP: ${otp}</b>`);
+
+    res.json({ message: "OTP sent" });
+
+  } catch (err) {
+    res.status(500).json({ message: "Server error" });
+  }
+};
+
+// ======================================================================
+// RESET PASSWORD
+// ======================================================================
+
+export const resetPassword = async (req, res) => {
+  const { email, otp, new_password } = req.body;
+
+  try {
+    const result = await masterDB.query(
+      `SELECT * FROM tbl_reset_token 
+       WHERE email=$1 AND otp=$2 AND expires_at > NOW()`,
+      [email, otp]
+    );
+
+    if (result.rows.length === 0) {
+      return res.status(400).json({ message: "Invalid/expired OTP" });
+    }
+
+    await LoginModel.updatePassword(email, new_password);
+
+    await masterDB.query(
+      "UPDATE tbl_reset_token SET otp=NULL WHERE email=$1",
+      [email]
+    );
+
+    res.json({ message: "Password reset successful" });
+
+  } catch (err) {
+    res.status(500).json({ message: "Server error" });
+  }
 };

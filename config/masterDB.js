@@ -3,7 +3,7 @@ const {Pool} = pkg;
 
 export const masterDB = new Pool({
     host:"localhost",
-    port:5432,
+    port:5433,
     user : "postgres",
     password :"root",
     database: "master"
